@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useRive } from '@rive-app/react-canvas';
 import useIllustrations from '../hooks/useIllustrations';
+import { API_BASE } from '../api';
 import '../styles/animations.css';
 
 const RIVE_SRC = '/fitness-buddy.riv';
@@ -448,8 +449,6 @@ function RiveExercise({ exerciseId }) {
   return <RiveComponent role="img" aria-label={`${exerciseId} animation`} />;
 }
 
-const IMG_BASE = import.meta.env.VITE_API_BASE || 'https://labanos.dk';
-
 function DbIllustration({ exerciseId }) {
   const { frames } = useIllustrations(exerciseId);
 
@@ -463,7 +462,7 @@ function DbIllustration({ exerciseId }) {
           return (
             <div className="db-illustration-frame" key={idx}>
               <img
-                src={`${IMG_BASE}/image.php?exercise_id=${encodeURIComponent(exerciseId)}&frame=${frame.frame_number}&v=${v}`}
+                src={`${API_BASE}/image.php?exercise_id=${encodeURIComponent(exerciseId)}&frame=${frame.frame_number}&v=${v}`}
                 alt={`${exerciseId} frame ${frame.frame_number}`}
                 loading="lazy"
               />

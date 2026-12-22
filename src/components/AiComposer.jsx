@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import WorkoutEditor from './WorkoutEditor';
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'https://labanos.dk';
+import { API_BASE } from '../api';
 
 const EXAMPLE_PROMPTS = [
   '20 min yoga for lower back pain',
