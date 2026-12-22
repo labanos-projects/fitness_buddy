@@ -1,7 +1,10 @@
 <?php
 // ─── AI Workout Composer ─────────────────────────────────────────────────────
-// POST { prompt } → returns a structured workout JSON (may include newExercises)
-set_time_limit(90); // ensure PHP doesn't kill us before curl finishes
+// POST { prompt, mode? } → returns a structured workout JSON (may include newExercises)
+// mode "timed" (default): exercises + workDuration/restDuration.
+// mode "sets": also items [{ id, sets, reps, unit: "reps"|"sec" }] with restDuration between sets.
+// The prompt is passed on to Gemini and never stored or logged here.
+set_time_limit(100); // ensure PHP doesn't kill us before curl finishes
 header('Content-Type: application/json');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: POST, OPTIONS');
@@ -23,7 +26,8 @@ if (!defined('GEMINI_API_KEY')) {
 
 // ─── Parse request ───────────────────────────────────────────────────────────
 $data = json_decode(file_get_contents('php://input'), true);
-$userPrompt = trim($data['prompt'] ?? '');
+$userPrompt = mb_substr(trim((string)($data['prompt'] ?? '')), 0, 500);
+$setsMode   = ($data['mode'] ?? '') === 'sets';
 
 if (empty($userPrompt)) {
     http_response_code(400); echo json_encode(['error' => 'prompt is required']); exit;
@@ -104,6 +108,22 @@ $exerciseLines = implode("\n", array_map(
     $builtInExercises
 ));
 
+$shape = '{"name":"...","description":"...","category":"hiit|yoga|strength|cardio|core","workDuration":30,"restDuration":10,"exercises":["id1","id2"],"newExercises":[{"id":"new-ex","name":"New Exercise","description":"How to do it.","category":"strength","muscles":["core","abs"]}]}';
+$modeRules = '- Include 4-16 exercises total (repetition is fine)
+- workDuration and restDuration are in seconds
+- Yoga: work 30-60s, rest 10-15s
+- HIIT: work 20-40s, rest 5-15s
+- Strength: work 30-45s, rest 15-20s';
+if ($setsMode) {
+    $shape = '{"name":"...","description":"...","category":"hiit|yoga|strength|cardio|core","restDuration":60,"items":[{"id":"id1","sets":3,"reps":10,"unit":"reps"},{"id":"plank","sets":3,"reps":30,"unit":"sec"}],"newExercises":[{"id":"new-ex","name":"New Exercise","description":"How to do it.","category":"strength","muscles":["core","abs"]}]}';
+    $modeRules = '- This is a sets-and-repetitions workout: the user finishes a set, rests, then does the next one
+- Include 3-8 different exercises in "items", each exercise once
+- For each item give sets (1-6) and reps (1-30) with unit "reps"
+- For holds such as planks and wall sits use unit "sec" and put the seconds (10-90) in reps
+- If the user names sets or reps (e.g. 3 x 10), use exactly those
+- restDuration is the rest between sets in seconds, usually 45-90';
+}
+
 $fullPrompt = <<<PROMPT
 You are a fitness program designer. Create a workout routine based on this request: "{$userPrompt}"
 
@@ -119,21 +139,15 @@ Rules:
     - description: 1-2 sentences on how to perform it
     - category: one of "cardio", "strength", or "yoga"
     - muscles: JSON array of target muscle group strings
-- Include 4-16 exercises total (repetition is fine)
-- workDuration and restDuration are in seconds
-- Yoga: work 30-60s, rest 10-15s
-- HIIT: work 20-40s, rest 5-15s
-- Strength: work 30-45s, rest 15-20s
+{$modeRules}
 - Match the requested duration as closely as possible
 - If all exercises are from the known list, set "newExercises" to []
 
 Respond with ONLY valid JSON and nothing else:
-{"name":"...","description":"...","category":"hiit|yoga|strength|cardio|core","workDuration":30,"restDuration":10,"exercises":["id1","id2"],"newExercises":[{"id":"new-ex","name":"New Exercise","description":"How to do it.","category":"strength","muscles":["core","abs"]}]}
+{$shape}
 PROMPT;
 
 // ─── Call Gemini API ─────────────────────────────────────────────────────────
-$url = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . GEMINI_API_KEY;
-
 $payload = [
     'contents' => [['parts' => [['text' => $fullPrompt]]]],
     'generationConfig' => [
@@ -145,19 +159,45 @@ $payload = [
     ],
 ];
 
-$ch = curl_init($url);
-curl_setopt_array($ch, [
-    CURLOPT_POST           => true,
-    CURLOPT_POSTFIELDS     => json_encode($payload),
-    CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_CONNECTTIMEOUT => 10,  // fail fast if server unreachable
-    CURLOPT_TIMEOUT        => 60,  // give Gemini up to 60s to respond
-]);
-$response = curl_exec($ch);
-$httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-$curlErr   = curl_error($ch);
-curl_close($ch);
+// The model list can include models this key can't use any more (404), or that are busy (429/503).
+// So go down the list until one answers, within the time we have.
+$startedAt = time();
+$response  = '';
+$httpCode  = 0;
+$curlErr   = '';
+// Google's own "latest" name first, when it's there: it moves along when models are retired.
+if (in_array('gemini-flash-latest', $allCandidates, true)) {
+    $allCandidates = array_values(array_unique(array_merge(['gemini-flash-latest'], $allCandidates)));
+}
+$attempts = [];
+foreach (array_slice($allCandidates, 0, 6) as $c) {
+    $attempts[] = [$c, $payload];
+}
+// Some models refuse the thinking setting (400): last, try the first ones again without it.
+$plain = $payload;
+unset($plain['generationConfig']['thinkingConfig']);
+foreach (array_slice($allCandidates, 0, 3) as $c) {
+    $attempts[] = [$c, $plain];
+}
+foreach ($attempts as [$candidateModel, $body]) {
+    $timeLeft = 85 - (time() - $startedAt);
+    if ($timeLeft < 10) break;
+    $model = $candidateModel;
+    $ch = curl_init("https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . GEMINI_API_KEY);
+    curl_setopt_array($ch, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => json_encode($body),
+        CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,  // fail fast if server unreachable
+        CURLOPT_TIMEOUT        => min(60, $timeLeft),
+    ]);
+    $response = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlErr  = curl_error($ch);
+    curl_close($ch);
+    if (!$curlErr && $httpCode === 200) break;
+}
 
 if ($curlErr) {
     http_response_code(502); echo json_encode(['error' => 'cURL error: ' . $curlErr]); exit;
@@ -195,6 +235,9 @@ if ($start === false || $end === false || $end <= $start) {
 
 $json    = substr($text, $start, $end - $start + 1);
 $workout = json_decode($json, true);
+if ($setsMode && is_array($workout['items'] ?? null)) {
+    $workout['exercises'] = array_map(fn($it) => $it['id'] ?? '', $workout['items']);
+}
 
 if (!$workout || !isset($workout['exercises']) || !is_array($workout['exercises'])) {
     http_response_code(500);
@@ -245,8 +288,27 @@ if (empty($workout['exercises'])) {
     exit;
 }
 
+if ($setsMode) {
+    $items = [];
+    foreach ($workout['items'] ?? [] as $it) {
+        if (!in_array($it['id'] ?? '', $allValidIds, true)) continue;
+        $sec     = ($it['unit'] ?? 'reps') === 'sec';
+        $items[] = [
+            'id'   => $it['id'],
+            'sets' => max(1, min(10, intval($it['sets'] ?? 3))),
+            'reps' => max($sec ? 5 : 1, min($sec ? 300 : 100, intval($it['reps'] ?? ($sec ? 30 : 10)))),
+            'unit' => $sec ? 'sec' : 'reps',
+        ];
+    }
+    $workout['items'] = $items;
+    $workout['mode']  = 'sets';
+} else {
+    unset($workout['items']);
+    $workout['mode'] = 'timed';
+}
+
 $workout['workDuration'] = max(10, min(120, intval($workout['workDuration'] ?? 30)));
-$workout['restDuration'] = max(5,  min(60,  intval($workout['restDuration']  ?? 10)));
+$workout['restDuration'] = max(5,  min($setsMode ? 180 : 60, intval($workout['restDuration'] ?? ($setsMode ? 60 : 10))));
 $workout['newExercises'] = $sanitisedNew;
 $workout['_model']       = $model;
 
