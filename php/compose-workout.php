@@ -4,25 +4,10 @@
 // mode "timed" (default): exercises + workDuration/restDuration.
 // mode "sets": also items [{ id, sets, reps, unit: "reps"|"sec" }] with restDuration between sets.
 // The prompt is passed on to Gemini and never stored or logged here.
-set_time_limit(100); // ensure PHP doesn't kill us before curl finishes
+require __DIR__ . '/lib.php';
+set_time_limit(110);
+start('POST');
 header('Content-Type: application/json');
-header('Access-Control-Allow-Origin: *');
-header('Access-Control-Allow-Methods: POST, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type, Authorization');
-
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') { http_response_code(204); exit; }
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-    http_response_code(405); echo json_encode(['error' => 'Method not allowed']); exit;
-}
-
-// ─── Gemini config ─────────────────────────────────────────────────────────────
-$configFile = __DIR__ . '/config.local.php';
-if (file_exists($configFile)) { require_once $configFile; }
-if (!defined('GEMINI_API_KEY')) {
-    $envKey = getenv('GEMINI_API_KEY');
-    if ($envKey) define('GEMINI_API_KEY', $envKey);
-    else { http_response_code(500); echo json_encode(['error' => 'Gemini API key not configured']); exit; }
-}
 
 // ─── Parse request ───────────────────────────────────────────────────────────
 $data = json_decode(file_get_contents('php://input'), true);
@@ -32,6 +17,8 @@ $setsMode   = ($data['mode'] ?? '') === 'sets';
 if (empty($userPrompt)) {
     http_response_code(400); echo json_encode(['error' => 'prompt is required']); exit;
 }
+limit('compose', 150, 30);
+$apiKey = gemini_key();
 
 // ─── Discover best available text model ─────────────────────────────────────
 function pick_text_model($apiKey) {
@@ -73,7 +60,7 @@ function pick_text_model($apiKey) {
     return [$candidates[0], $candidates];
 }
 
-[$model, $allCandidates] = pick_text_model(GEMINI_API_KEY);
+[$model, $allCandidates] = pick_text_model($apiKey);
 if (!$model) {
     http_response_code(500);
     echo json_encode(['error' => 'No suitable text generation model found on this API key']);
@@ -99,9 +86,21 @@ $builtInExercises = [
     ['id' => 'warrior-ii',          'name' => 'Warrior II',             'category' => 'yoga',     'muscles' => 'legs, hips, shoulders'],
     ['id' => 'childs-pose',         'name' => "Child's Pose",          'category' => 'yoga',     'muscles' => 'back, hips'],
     ['id' => 'seated-forward-fold', 'name' => 'Seated Forward Fold',    'category' => 'yoga',     'muscles' => 'hamstrings, back'],
+    ['id' => 'bridge-pose', 'name' => 'Bridge Pose', 'category' => 'yoga', 'muscles' => 'glutes, back'],
+    ['id' => 'low-lunge-twist', 'name' => 'Low Lunge Twist', 'category' => 'yoga', 'muscles' => 'hips, spine'],
+    ['id' => 'triangle-pose', 'name' => 'Triangle Pose', 'category' => 'yoga', 'muscles' => 'hamstrings, obliques'],
+    ['id' => 'seated-spinal-twist', 'name' => 'Seated Spinal Twist', 'category' => 'yoga', 'muscles' => 'spine, hips'],
+    ['id' => 'supine-spinal-twist', 'name' => 'Lying Spinal Twist', 'category' => 'yoga', 'muscles' => 'spine, back'],
+    ['id' => 'thread-the-needle', 'name' => 'Thread the Needle', 'category' => 'yoga', 'muscles' => 'shoulders, back'],
+    ['id' => 'happy-baby-pose', 'name' => 'Happy Baby Pose', 'category' => 'yoga', 'muscles' => 'hips, back'],
+    ['id' => 'eagle-arms', 'name' => 'Eagle Arms', 'category' => 'yoga', 'muscles' => 'shoulders, back'],
+    ['id' => 'neck-rolls', 'name' => 'Neck Rolls', 'category' => 'yoga', 'muscles' => 'neck'],
+    ['id' => 'shoulder-shrugs', 'name' => 'Shoulder Shrugs', 'category' => 'yoga', 'muscles' => 'shoulders, neck'],
+    ['id' => 'savasana', 'name' => 'Savasana', 'category' => 'yoga', 'muscles' => 'full-body'],
 ];
 
 $builtInIds = array_column($builtInExercises, 'id');
+
 
 $exerciseLines = implode("\n", array_map(
     fn($e) => "- {$e['id']} ({$e['category']}): {$e['name']}, targets {$e['muscles']}",
@@ -183,7 +182,7 @@ foreach ($attempts as [$candidateModel, $body]) {
     $timeLeft = 85 - (time() - $startedAt);
     if ($timeLeft < 10) break;
     $model = $candidateModel;
-    $ch = curl_init("https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . GEMINI_API_KEY);
+    $ch = curl_init("https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . $apiKey);
     curl_setopt_array($ch, [
         CURLOPT_POST           => true,
         CURLOPT_POSTFIELDS     => json_encode($body),

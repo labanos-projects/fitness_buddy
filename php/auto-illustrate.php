@@ -2,51 +2,18 @@
 // ─── Auto-Illustrate new exercise ────────────────────────────────────────────
 // POST { exercise_id, name, description, category, muscles }
 // Public endpoint — no auth required, but idempotent:
-// if an illustration already exists in the DB it returns immediately (skip).
+// if a picture already exists it returns immediately (skip).
+require __DIR__ . '/lib.php';
 set_time_limit(150);
-header('Content-Type: application/json');
-header('Access-Control-Allow-Origin: *');
-header('Access-Control-Allow-Methods: POST, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type');
+start('POST');
 
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') { http_response_code(204); exit; }
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-    http_response_code(405); echo json_encode(['error' => 'Method not allowed']); exit;
-}
+$data = json_decode((string) file_get_contents('php://input'), true);
+if (!is_array($data)) answer(['error' => 'Invalid JSON'], 400);
 
-// ─── DB connection ────────────────────────────────────────────────────────────
-define('DB_HOST', '%%DB_HOST%%');
-define('DB_NAME', '%%DB_NAME%%');
-define('DB_USER', '%%DB_USER%%');
-define('DB_PASS', '%%DB_PASS%%');
-
-try {
-    $pdo = new PDO(
-        'mysql:host='.DB_HOST.';dbname='.DB_NAME.';charset=utf8mb4',
-        DB_USER, DB_PASS,
-        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
-    );
-} catch (Exception $e) {
-    http_response_code(500); echo json_encode(['error' => 'DB connection failed']); exit;
-}
-
-// ─── Gemini config ────────────────────────────────────────────────────────────
-$configFile = __DIR__ . '/config.local.php';
-if (file_exists($configFile)) { require_once $configFile; }
-if (!defined('GEMINI_API_KEY')) {
-    $envKey = getenv('GEMINI_API_KEY');
-    if ($envKey) define('GEMINI_API_KEY', $envKey);
-    else { http_response_code(500); echo json_encode(['error' => 'Gemini API key not configured']); exit; }
-}
-
-// ─── Parse request ────────────────────────────────────────────────────────────
-$data = json_decode(file_get_contents('php://input'), true);
-if (!$data) { http_response_code(400); echo json_encode(['error' => 'Invalid JSON']); exit; }
-
-$exerciseId  = trim($data['exercise_id']  ?? '');
-$name        = trim($data['name']         ?? '');
-$description = trim($data['description']  ?? '');
-$category    = trim($data['category']     ?? 'strength');
+$exerciseId  = trim((string) ($data['exercise_id'] ?? ''));
+$name        = mb_substr(trim((string) ($data['name'] ?? '')), 0, 80);
+$description = mb_substr(trim((string) ($data['description'] ?? '')), 0, 400);
+$category    = mb_substr(trim((string) ($data['category'] ?? 'strength')), 0, 20);
 $muscles     = $data['muscles'] ?? [];
 
 if (!$exerciseId || !$name) {
@@ -58,16 +25,14 @@ if (!preg_match('/^[a-z0-9\-]{1,80}$/', $exerciseId)) {
     http_response_code(400); echo json_encode(['error' => 'Invalid exercise_id']); exit;
 }
 
-// ─── Idempotency check — skip if illustration already exists ──────────────────
-$check = $pdo->prepare('SELECT COUNT(*) FROM exercise_illustrations WHERE exercise_id = ?');
-$check->execute([$exerciseId]);
-if ($check->fetchColumn() > 0) {
-    echo json_encode(['skipped' => true, 'exercise_id' => $exerciseId, 'reason' => 'already illustrated']);
-    exit;
+// ─── Already there? ─────────────────────────────────────────────────────────────
+if (is_file(picture_path($exerciseId))) {
+    answer(['skipped' => true, 'exercise_id' => $exerciseId, 'reason' => 'already illustrated']);
 }
+limit('illustrate', 40, 20);
 
 // ─── Build illustration prompt ────────────────────────────────────────────────
-$muscleStr = is_array($muscles) ? implode(', ', $muscles) : (string)$muscles;
+$muscleStr = mb_substr(is_array($muscles) ? implode(', ', array_filter($muscles, 'is_string')) : (string) $muscles, 0, 200);
 $catLabel  = ucfirst($category);
 
 $prompt = "Two-frame movement breakdown illustration for a fitness app exercise called \"{$name}\".\n\n";
@@ -87,7 +52,7 @@ $prompt .= "Output a square 1024x1024 pixel image.";
 
 // ─── Call Gemini image model ──────────────────────────────────────────────────
 $GEMINI_MODEL = 'gemini-2.5-flash-image';
-$url = "https://generativelanguage.googleapis.com/v1beta/models/{$GEMINI_MODEL}:generateContent?key=" . GEMINI_API_KEY;
+$url = "https://generativelanguage.googleapis.com/v1beta/models/{$GEMINI_MODEL}:generateContent?key=" . gemini_key();
 
 $payload = [
     'contents' => [['parts' => [['text' => $prompt]]]],
@@ -122,11 +87,9 @@ $parts  = $result['candidates'][0]['content']['parts'] ?? [];
 
 // Find image part
 $imageData = null;
-$mimeType  = 'image/png';
 foreach ($parts as $part) {
     if (isset($part['inlineData']['mimeType']) && strncmp($part['inlineData']['mimeType'], 'image/', 6) === 0) {
         $imageData = $part['inlineData']['data'];
-        $mimeType  = $part['inlineData']['mimeType'];
         break;
     }
 }
@@ -135,16 +98,6 @@ if (!$imageData) {
     http_response_code(502); echo json_encode(['error' => 'No image generated by Gemini']); exit;
 }
 
-// ─── Store in DB ──────────────────────────────────────────────────────────────
-$stmt = $pdo->prepare(
-    "INSERT INTO exercise_illustrations (exercise_id, frame_number, image_base64, mime_type, prompt_used)
-     VALUES (?, 1, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE image_base64=VALUES(image_base64), mime_type=VALUES(mime_type),
-                             prompt_used=VALUES(prompt_used), updated_at=NOW()"
-);
-$stmt->execute([$exerciseId, $imageData, $mimeType, $prompt]);
-
-echo json_encode([
-    'success'     => true,
-    'exercise_id' => $exerciseId,
-]);
+// ─── Keep it ─────────────────────────────────────────────────────────────────
+if (!save_picture($exerciseId, (string) base64_decode($imageData), $prompt)) answer(['error' => 'Could not store the picture'], 500);
+answer(['success' => true, 'exercise_id' => $exerciseId]);
