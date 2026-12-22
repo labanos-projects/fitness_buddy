@@ -1,18 +1,9 @@
 import { useState, useEffect } from 'react';
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'https://labanos.dk';
+import { API_BASE } from '../api';
+
 const cache = {};
 const pending = {};
-
-export function clearCache(exerciseId) {
-  if (exerciseId) {
-    delete cache[exerciseId];
-    delete pending[exerciseId];
-  } else {
-    Object.keys(cache).forEach((k) => delete cache[k]);
-    Object.keys(pending).forEach((k) => delete pending[k]);
-  }
-}
 
 export default function useIllustrations(exerciseId) {
   const [data, setData] = useState(cache[exerciseId] || { frames: null, prompt: '' });
