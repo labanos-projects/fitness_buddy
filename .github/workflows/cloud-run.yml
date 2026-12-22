@@ -1,0 +1,85 @@
+name: Cloud Run (API)
+
+# Composer and exercise pictures (php/) as a container on Google Cloud Run (platform: labanos-projects/labanos-platform,
+# infra/fitness_buddy.tf). Push to main touching php/ or docker/ → STAGING, then PROD if staging passed its test.
+# Login via Workload Identity Federation as deploy-fitness-buddy@ (no keys). The Gemini key goes from the GitHub secret
+# GEMINI_API_KEY into Secret Manager, where the service reads it.
+
+on:
+  push:
+    branches: [main]
+    paths: ['php/**', 'docker/**', '.github/workflows/cloud-run.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cloud-run
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        environment: [staging, prod]
+    env:
+      APP: fitness-buddy
+      ENV: ${{ matrix.environment }}
+      PROJECT: ${{ vars.GCP_PROJECT_ID || secrets.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION || secrets.GCP_REGION }}
+      WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER || secrets.GCP_WIF_PROVIDER }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: deploy-fitness-buddy@${{ env.PROJECT }}.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Gemini key into Secret Manager (only when it changed)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          [ -n "$GEMINI_API_KEY" ] || { echo "::error::GitHub secret GEMINI_API_KEY is missing"; exit 1; }
+          CURRENT=$(gcloud secrets versions access latest --secret=fitness-buddy-gemini-key --project "$PROJECT" 2>/dev/null || true)
+          if [ "$CURRENT" != "$GEMINI_API_KEY" ]; then
+            printf '%s' "$GEMINI_API_KEY" | gcloud secrets versions add fitness-buddy-gemini-key --data-file=- --project "$PROJECT" --quiet
+          fi
+
+      - name: Build, push, deploy
+        run: |
+          IMAGE="$REGION-docker.pkg.dev/$PROJECT/apps/$APP:${GITHUB_SHA::12}"
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build -f docker/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
+          gcloud run deploy "$APP-$ENV" --image "$IMAGE" --region "$REGION" --project "$PROJECT" \
+            --service-account "run-$APP-$ENV@$PROJECT.iam.gserviceaccount.com" \
+            --set-secrets "GEMINI_API_KEY=fitness-buddy-gemini-key:latest" \
+            --execution-environment gen2 \
+            --clear-volumes --clear-volume-mounts \
+            --add-volume "name=files,type=cloud-storage,bucket=$PROJECT-$APP-$ENV-files,mount-options=implicit-dirs;uid=33;gid=33" \
+            --add-volume-mount "volume=files,mount-path=/data" \
+            --allow-unauthenticated --min-instances 0 --max-instances 2 --cpu 1 --memory 512Mi --timeout 170 --quiet
+          echo "URL=$(gcloud run services describe "$APP-$ENV" --region "$REGION" --project "$PROJECT" --format='value(status.url)')" >> "$GITHUB_ENV"
+
+      - name: Smoke test (picture list; on staging also one real workout in sets)
+        run: |
+          code=$(curl -s -o /tmp/list -w '%{http_code}' "$URL/illustrations.php")
+          echo "illustrations.php → $code: $(head -c 200 /tmp/list)"
+          [ "$code" = 200 ] || { echo "::error::Expected 200, got $code"; exit 1; }
+          if [ "$ENV" = staging ]; then
+            for mode in timed sets; do
+              code=$(curl -s -m 120 -o /tmp/w -w '%{http_code}' -H 'Content-Type: application/json' \
+                -d "{\"prompt\":\"Legs and core with squats, lunges and plank, 3 x 10\",\"mode\":\"$mode\"}" "$URL/compose-workout.php")
+              echo "compose $mode → $code: $(head -c 900 /tmp/w)"
+              [ "$code" = 200 ] || { echo "::error::Composer failed ($mode): $code"; exit 1; }
+            done
+          fi
+          echo "::notice::fitness-buddy $ENV is up at $URL"
